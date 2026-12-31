@@ -172,6 +172,30 @@ static int run_one_job(struct pingpong_context *ctx, struct perftest_parameters 
 	return SUCCESS;
 }
 
+/* Both launch modes use the same byte units and interval semantics. Warmup is
+ * separate from the two duration margins included in posted/completed. */
+static void format_write_volume(char *out, size_t len, const struct perftest_parameters *params)
+{
+	const struct write_volume *v = &params->write_volume;
+	uint64_t size = params->size;
+	out[0] = '\0';
+	if (!params->report_write_volume || !size || !v->start_ns ||
+	    v->sample_start_ns < v->start_ns || v->sample_end_ns <= v->sample_start_ns ||
+	    v->end_ns < v->sample_end_ns || params->iters > v->completed_ops ||
+	    v->completed_ops > v->posted_ops || v->posted_ops > UINT64_MAX / size ||
+	    v->warmup_ops > UINT64_MAX / size)
+		return;
+	int n = snprintf(out, len, "{\"v\":1,\"message_bytes\":%" PRIu64
+		",\"warmup_payload_bytes\":%" PRIu64 ",\"posted_payload_bytes\":%" PRIu64
+		",\"completed_payload_bytes\":%" PRIu64 ",\"sample_payload_bytes\":%" PRIu64
+		",\"start_ns\":%" PRIu64 ",\"sample_start_ns\":%" PRIu64
+		",\"sample_end_ns\":%" PRIu64 ",\"end_ns\":%" PRIu64 "}",
+		size, v->warmup_ops * size, v->posted_ops * size, v->completed_ops * size,
+		params->iters * size, v->start_ns, v->sample_start_ns, v->sample_end_ns, v->end_ns);
+	if (n < 0 || (size_t)n >= len)
+		out[0] = '\0';
+}
+
 /* agent_repl (FMT-1267): role-pure REPL. Warm device/PD/MR/CQ/CUDA + OOB socket
  * are already up; per stdin job, run_one_job recreates the QP (warm MR reused)
  * and runs the fixed role, emitting a result on fd 3 (client = measurement,
@@ -198,6 +222,7 @@ static void agent_repl(struct pingpong_context *ctx, struct perftest_parameters 
 		{ char *pq = strstr(line, "\"port\":"); if (pq) user_param->port = atoi(pq + 7); }
 		if (user_param->machine == SERVER)
 			dprintf(g_agent_fd, "{\"v\":1,\"type\":\"ready\",\"id\":%ld}\n", jid);
+		memset(&user_param->write_volume, 0, sizeof(user_param->write_volume));
 		if (run_one_job(ctx, user_param, user_comm, my_dest, rem_dest, my_bw_rep, rem_bw_rep)) {
 			dprintf(g_agent_fd, "{\"v\":1,\"type\":\"result\",\"id\":%ld,\"role\":\"%s\",\"status\":\"failed\",\"fault\":{\"reason\":\"qp_setup_failed\"}}\n", jid, role);
 			/* FMT-1267 server-survival invariant: a job-level failure (peer died
@@ -209,12 +234,15 @@ static void agent_repl(struct pingpong_context *ctx, struct perftest_parameters 
 			 * agent, whose peer then connect-refused and also exited. */
 			continue;
 		}
-		if (user_param->machine == CLIENT)
-			dprintf(g_agent_fd, "{\"v\":1,\"type\":\"result\",\"id\":%ld,\"role\":\"client\",\"status\":\"ok\",\"verb\":\"write_bw\",\"size\":%lu,\"measurement\":{\"bw_peak_gbps\":%.2f,\"bw_avg_gbps\":%.2f,\"bw_min_gbps\":%.2f,\"msg_rate_mpps\":%.6f}}\n",
+		if (user_param->machine == CLIENT) {
+			char volume[512];
+			format_write_volume(volume, sizeof(volume), user_param);
+			dprintf(g_agent_fd, "{\"v\":1,\"type\":\"result\",\"id\":%ld,\"role\":\"client\",\"status\":\"ok\",\"verb\":\"write_bw\",\"size\":%lu,\"measurement\":{\"bw_peak_gbps\":%.2f,\"bw_avg_gbps\":%.2f,\"bw_min_gbps\":%.2f,\"msg_rate_mpps\":%.6f%s%s}}\n",
 				jid, (unsigned long)my_bw_rep->size, json_finite(my_bw_rep->bw_peak),
 				json_finite(my_bw_rep->bw_avg), json_finite(my_bw_rep->bw_min),
-				json_finite(my_bw_rep->msgRate_avg));
-		else
+				json_finite(my_bw_rep->msgRate_avg),
+				volume[0] ? ",\"write_volume\":" : "", volume);
+		} else
 			dprintf(g_agent_fd, "{\"v\":1,\"type\":\"result\",\"id\":%ld,\"role\":\"server\",\"status\":\"ok\"}\n", jid);
 	}
 	dprintf(g_agent_fd, "{\"v\":1,\"type\":\"bye\"}\n");
@@ -255,6 +283,13 @@ int main(int argc, char *argv[])
 			fprintf(stderr," Parser function exited with Error\n");
 		goto return_error;
 	}
+
+	const char *report_volume = getenv("PERFTEST_REPORT_WRITE_VOLUME");
+	user_param.report_write_volume = report_volume && !strcmp(report_volume, "1") &&
+		user_param.machine == CLIENT && user_param.verb == WRITE &&
+		user_param.connection_type == RC && !user_param.duplex && !user_param.dualport &&
+		!user_param.data_validation && user_param.test_type == DURATION &&
+		user_param.test_method == RUN_REGULAR;
 
 	if((user_param.connection_type == DC || user_param.use_xrc) && user_param.duplex) {
 		user_param.num_of_qps *= 2;
@@ -679,6 +714,13 @@ int main(int argc, char *argv[])
 		}
 
 		print_report_bw(&user_param,&my_bw_rep);
+
+		if (user_param.report_write_volume) {
+			char volume[512];
+			format_write_volume(volume, sizeof(volume), &user_param);
+			if (volume[0])
+				printf("PERFTEST_WRITE_VOLUME %s\n", volume);
+		}
 
 		if (getenv("PERFTEST_AGENT")) {
 			dprintf(g_agent_fd, "{\"v\":1,\"type\":\"result\",\"id\":0,\"role\":\"%s\",\"status\":\"ok\",\"verb\":\"write_bw\",\"size\":%lu,\"measurement\":{\"bw_peak_gbps\":%.2f,\"bw_avg_gbps\":%.2f,\"bw_min_gbps\":%.2f,\"msg_rate_mpps\":%.6f}}\n",

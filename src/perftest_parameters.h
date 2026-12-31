@@ -485,7 +485,15 @@ enum validation_mode {
 	VALIDATION_MODE_READ    /* Initiator validates data it READ */
 };
 
+/* Client-local diagnostics; never exchanged in bw_report_data. */
+struct write_volume {
+	uint64_t start_ns, sample_start_ns, sample_end_ns, end_ns;
+	uint64_t warmup_ops, posted_ops, completed_ops;
+};
+
 struct perftest_parameters {
+	int report_write_volume;
+	struct write_volume write_volume;
 
 	int				port;
 	char				*ib_devname;

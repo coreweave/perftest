@@ -1,4 +1,5 @@
 #include <stdbool.h>
+#include <time.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -4371,6 +4372,15 @@ cleaning:
 /******************************************************************************
  *
  ******************************************************************************/
+/* CLOCK_MONOTONIC matches the Gamble observer on the same node. */
+static uint64_t volume_clock_ns(void)
+{
+	struct timespec ts;
+	if (clock_gettime(CLOCK_MONOTONIC, &ts))
+		return 0;
+	return (uint64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
+}
+
 int perform_warm_up(struct pingpong_context *ctx,struct perftest_parameters *user_param)
 {
 	int 			ne,qp_index,warmindex,warmupsession;
@@ -4391,6 +4401,9 @@ int perform_warm_up(struct pingpong_context *ctx,struct perftest_parameters *use
 	if (user_param->connection_type != RawEth)
 		ctx_post_send_work_request_func_pointer(ctx, user_param);
 #endif
+
+	if (user_param->report_write_volume)
+		user_param->write_volume.start_ns = volume_clock_ns();
 
 	/* Clean up the pipe */
 	ne = ibv_poll_cq(ctx->send_cq,user_param->tx_depth,wc_for_cleaning);
@@ -4438,6 +4451,9 @@ int perform_warm_up(struct pingpong_context *ctx,struct perftest_parameters *use
 		} while (warmindex);
 	}
 
+	/* Each warmup list on every QP was posted and acknowledged. */
+	if (user_param->report_write_volume)
+		user_param->write_volume.warmup_ops = (uint64_t)num_of_qps * warmupsession;
 cleaning:
 	free(wc_for_cleaning);
 	return return_value;
@@ -4490,6 +4506,8 @@ int run_iter_bw(struct pingpong_context *ctx,struct perftest_parameters *user_pa
 
 	ALLOCATE(wc ,struct ibv_wc ,dyn_ctx->config.max);
 	if (user_param->test_type == DURATION) {
+		if (user_param->report_write_volume && !user_param->write_volume.warmup_ops)
+			user_param->write_volume.start_ns = volume_clock_ns();
 		duration_param=user_param;
 		duration_param->state = START_STATE;
 		signal(SIGALRM, catch_alarm);
@@ -4744,6 +4762,11 @@ int run_iter_bw(struct pingpong_context *ctx,struct perftest_parameters *user_pa
 	if (user_param->noPeak == ON && user_param->test_type == ITERATIONS)
 		user_param->tcompleted[0] = get_cycles();
 
+	if (user_param->report_write_volume) {
+		user_param->write_volume.end_ns = volume_clock_ns();
+		user_param->write_volume.posted_ops = totscnt;
+		user_param->write_volume.completed_ops = totccnt;
+	}
 cleaning:
 	free(dyn_ctx);
 	free(wc);
@@ -6820,11 +6843,15 @@ void catch_alarm(int sig)
 			duration_param->state = SAMPLE_STATE;
 			get_cpu_stats(duration_param,1);
 			duration_param->tposted[0] = get_cycles();
+			if (duration_param->report_write_volume)
+				duration_param->write_volume.sample_start_ns = volume_clock_ns();
 			alarm(duration_param->duration - 2*(duration_param->margin));
 			break;
 		case SAMPLE_STATE:
 			duration_param->state = STOP_SAMPLE_STATE;
 			duration_param->tcompleted[0] = get_cycles();
+			if (duration_param->report_write_volume)
+				duration_param->write_volume.sample_end_ns = volume_clock_ns();
 			get_cpu_stats(duration_param,2);
 			if (duration_param->margin > 0)
 				alarm(duration_param->margin);
